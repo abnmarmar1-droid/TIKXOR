@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+permissions:
+  contents: read
+  packages: read
+
 concurrency:
   group: tikxor-build-${{ github.ref }}
   cancel-in-progress: true
