@@ -10,9 +10,6 @@ on:
 
 permissions:
   contents: read
-
-permissions:
-  contents: read
   packages: read
 
 concurrency:
