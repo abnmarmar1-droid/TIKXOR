@@ -1,0 +1,1522 @@
+/*
+ * Forked from:
+ * https://github.com/ReVanced/revanced-patches/blob/377d4e15016296b45d809697f7f69bce74badd3a/extensions/tiktok/src/main/java/app/revanced/extension/tiktok/settings/preference/TikTokPreferenceFragment.java
+ * Mirror, since GitHub blocks the original: https://gitlab.com/ReVanced/revanced-patches/-/blob/main/extensions/tiktok/src/main/java/app/revanced/extension/tiktok/settings/preference/TikTokPreferenceFragment.java
+ */
+
+package app.morphe.extension.tiktok.settings.preference;
+
+import static app.morphe.extension.tiktok.settings.preference.SettingsHomePage.gridShown;
+import static app.morphe.extension.tiktok.settings.preference.SettingsHomePage.settingsAsList;
+import static app.morphe.extension.tiktok.settings.preference.SettingsPageIndex.allRows;
+import static app.morphe.extension.tiktok.settings.preference.SettingsPageIndex.normalizeSearchText;
+import static app.morphe.extension.tiktok.settings.preference.SettingsPageList.mark;
+import static app.morphe.extension.tiktok.settings.preference.SettingsPageList.scrollToPreference;
+import static app.morphe.extension.tiktok.settings.preference.SettingsPageList.scrollUntilLaidOut;
+
+import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Bundle;
+import android.preference.Preference;
+import android.preference.PreferenceScreen;
+import android.provider.DocumentsContract;
+import android.view.View;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.ListView;
+
+import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.settings.Setting;
+import app.morphe.extension.shared.settings.preference.AbstractPreferenceFragment;
+import app.morphe.extension.tiktok.featuregatelab.FeatureGateLabFragment;
+import app.morphe.extension.tiktok.featuregatelab.FeatureGateLabRuntime;
+import app.morphe.extension.tiktok.settings.L10n;
+import app.morphe.extension.tiktok.settings.Settings;
+import app.morphe.extension.tiktok.settings.SystemBarInsets;
+import app.morphe.extension.tiktok.settings.preference.SettingsPageIndex.SearchResult;
+import app.morphe.extension.tiktok.settings.preference.SettingsPageIndex.WaitingResultPreference;
+
+import java.util.ArrayList;
+import java.util.List;
+
+@SuppressWarnings("deprecation")
+public class TikTokPreferenceFragment extends TikTokPreferenceBinding {
+    static final String FEATURE_GATE_LAB_KEY = "action_feature_gate_lab";
+    /** A switch from a patch left unticked in the Manager is on no page and in no index, and
+     *  nothing else on the screen says so (#29 looked for Fill without its patch). */
+    private static final String NO_MATCHES_SUMMARY = "Try a different word or clear the search. "
+            + "Switches from patches you didn't tick in Morphe Manager aren't listed.";
+    private static final int REQUEST_DOWNLOAD_PATH_FOLDER = 8841;
+    private static final String ARG_SECTION = "morphe_settings_section";
+    private static final String ARG_HUB = "morphe_settings_hub";
+    private static final String ARG_SEARCH = "morphe_settings_search";
+    private static final String ARG_TARGET_KEY = "morphe_settings_target_key";
+    /** A checklist row's one box: the setting key of the member search landed on. */
+    private static final String ARG_TARGET_MEMBER = "morphe_settings_target_member";
+    /**
+     * The row a restart was pressed with at the top of the screen. The page comes back scrolled
+     * to it, quietly: unlike a search result's target it isn't flashed and changes nothing else.
+     */
+    private static final String ARG_RETURN_ROW = "morphe_settings_return_row";
+    /** Between the page and the row in a return marker: "home#hushfeed_paused". */
+    private static final char ROW_MARK = '#';
+    /** The page names a restart's return marker carries ({@link #pageKey}). */
+    public static final String PAGE_HOME = "home";
+    /** The Feature Gate Lab, which the settings screen opens over home after a restart from it. */
+    public static final String PAGE_LAB = "lab";
+    static final String REPORT_PROBLEM_KEY = "action_report_problem";
+    static final String SUPPORT_KEY = "action_support_hushfeed";
+    static final String SUPPORT_URL = "https://ko-fi.com/X8K126YVER";
+    static final String PAGE_SEARCH = "search";
+    private static final String PAGE_HUB = "hub:";
+    private static final String PAGE_SECTION = "section:";
+    // Volatile: a file read or write's worker looks it up to report in the page open now.
+    private static volatile TikTokPreferenceFragment activeFragment;
+    /**
+     * In the screen while a restart is owed, off it otherwise. The list never draws it: its button
+     * is pinned under the page in {@link #restartSlot}.
+     */
+    private RestartPendingPreference restartPending;
+    /** Rows on this page whose sentence was swapped for "Restart pending.", to swap back. */
+    private final java.util.Set<Preference> pendingSummaries =
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    /**
+     * Which folder setting the picker was opened for, by key rather than by the preference
+     * itself. The picker is a separate activity, so this one is routinely destroyed behind it
+     * and the object that was waiting no longer belongs to the screen that comes back.
+     */
+    private static String pendingDownloadPathKey;
+    private static final String PENDING_DOWNLOAD_PATH_STATE = "morphe_pending_download_path";
+    private static final String SEARCH_QUERY_STATE = "morphe_search_query";
+    private static final String SEARCH_POSITION_STATE = "morphe_search_position";
+    private static final String SEARCH_OFFSET_STATE = "morphe_search_offset";
+    private static final String SEARCH_POSITION_QUERY_STATE = "morphe_search_position_query";
+    private int searchPosition = -1, searchOffset;
+    private String searchPositionQuery;
+    private SettingsListAdapter styledAdapter;
+    /**
+     * Set once this page has scrolled to where it was opened for. Back to a page another one
+     * opened over brings this same instance back with a new view and no saved state, which
+     * looks like an arrival; the page keeps where the reader left it instead.
+     */
+    private boolean arrived;
+    private PreferenceScreen searchScreen;
+    private List<SearchResult> searchIndex;
+    /** Set when a search result opens its page, where its setting may change. */
+    private boolean searchIndexStale;
+    private final List<Preference> searchRows = new ArrayList<>();
+    /** The search the rows below the box show, trimmed. */
+    private String shownSearch = "";
+    private SettingsSearchInputPreference searchInput;
+    private SettingsHeaderPreference masterHeader;
+    /** The bar pinned above the list: the main header, once the page it heads is fully built. */
+    private SettingsHeaderPreference barHeader;
+    private android.widget.FrameLayout barSlot;
+    private final SettingsHomePage home = new SettingsHomePage(this);
+    final SettingsPageIndex pages = new SettingsPageIndex(this);
+    /** The category whose page shows in place of the main page, or null on the main page. */
+    private Section openPage;
+    /**
+     * The chips' pinned copy, over the top of the list: shown once the page's own chips, the row
+     * right under Search, have scrolled away, so the chips stay in reach on a long page.
+     */
+    private android.widget.FrameLayout chipSlot;
+    /** The page the pinned copy was built for, so a chip tap builds it again. */
+    private Section pinnedChipsFor;
+    /** The green Tap to apply changes button, pinned under the page while a restart is owed. */
+    private android.widget.FrameLayout restartSlot;
+    /** Tags the slot the restart button is pinned in, for tests. */
+    static final String RESTART_SLOT_TAG = "hushfeed_restart_slot";
+    /** Tags the slot the chips' pinned copy goes in, for tests. */
+    static final String PINNED_CHIPS_TAG = "hushfeed_pinned_chips";
+    /** Reset to defaults, at the end of the open page. */
+    private Preference resetRow;
+    static final String RESET_PAGE_KEY = "action_reset_page";
+    static final String EXPORT_KEY = "action_export_settings";
+    static final String IMPORT_KEY = "action_import_settings";
+    static final String SUSPENDED_KEY = "hushfeed_suspended";
+    /** TikTok's own help page for banned accounts, from its help center's list of articles. */
+    static final String SUSPENDED_HELP_URL =
+            "https://support.tiktok.com/en/safety-hc/account-and-user-safety/content-violations-and-bans";
+    private static final String EXPANDED_STATE = "morphe_expanded_settings";
+    private static final String SEARCH_ACTIVE_STATE = "morphe_inline_search_active";
+    private static final String ARG_EXPANDED = "morphe_initial_expanded_settings";
+    private ArrayList<String> restoredExpanded;
+    private ArrayList<String> searchExpanded;
+    private boolean restoringState, restoredSearch;
+
+    @Override public void onCreate(Bundle state) {
+        restoringState = state != null;
+        if (state != null) {
+            restoredExpanded = state.getStringArrayList(EXPANDED_STATE);
+            restoredSearch = state.getBoolean(SEARCH_ACTIVE_STATE);
+        }
+        super.onCreate(state);
+    }
+
+    /**
+     * Each section carries one sentence, used both as the subtitle on the home row and as the
+     * caption at the top of its own page. There used to be two, and they disagreed: the
+     * Downloads row promised quality and subtitles while its page said path and watermark.
+     */
+    enum Section {
+        FEED_FILTER("Feed filter", "Choose what reaches your feed", SettingsMenuPreference.Icon.FILTER),
+        FEED_NAVIGATION("Feed tabs", "Arrange your feed and bottom tabs", SettingsMenuPreference.Icon.TABS),
+        INTERFACE("Feed screen", "Captions, gestures and on-screen controls", SettingsMenuPreference.Icon.LAYOUT),
+        PLAYBACK("Playback", "Quality, speed and auto-advance", SettingsMenuPreference.Icon.PLAYBACK),
+        SCREEN_TIME("Screen time", "Daily budgets, reminders and the hold", SettingsMenuPreference.Icon.SCREEN_TIME),
+        COMMENTS("Comments", "Filters, translation and copy options", SettingsMenuPreference.Icon.COMMENTS),
+        DOWNLOADS("Downloads", "Quality, files, subtitles and hand-off", SettingsMenuPreference.Icon.DOWNLOADS),
+        SHARE("Share sheet", "People, shortcuts and sending controls", SettingsMenuPreference.Icon.SHARE),
+        INBOX("Inbox", "Choose which rows and controls appear", SettingsMenuPreference.Icon.INBOX),
+        PRIVACY("Privacy", "Tracking, device access and links", SettingsMenuPreference.Icon.PRIVACY),
+        REGION("Region", "Country and network preferences", SettingsMenuPreference.Icon.REGION),
+        BEHAVIOR("App", "Layout, search, profile and system", SettingsMenuPreference.Icon.BEHAVIOR),
+        LOOK("Colors and language", "Theme, animated text and language", SettingsMenuPreference.Icon.PALETTE),
+        DIAGNOSTICS("Pause and diagnostics", "Pause TIKXOR, logging, hook status and reports", SettingsMenuPreference.Icon.DIAGNOSTICS),
+        BACKUP("Backup and restore", "Save, restore, reset and undo your settings", SettingsMenuPreference.Icon.BACKUP);
+
+        final String title;
+        final String description;
+        final SettingsMenuPreference.Icon icon;
+
+        Section(String title, String description, SettingsMenuPreference.Icon icon) {
+            this.title = title;
+            this.description = description;
+            this.icon = icon;
+        }
+    }
+
+    /**
+     * The one page that isn't a section. Every section is a row on the home page (Matt,
+     * 2026-10-12: at most one level below it), so the four groups that used to sit between them
+     * are gone, and a restart marker naming one of those opens the home page.
+     */
+    enum Hub {
+        ABOUT("About TIKXOR", "Version, changes and licenses");
+
+        final String title;
+        final String description;
+
+        Hub(String title, String description) {
+            this.title = title;
+            this.description = description;
+        }
+    }
+
+    public static void openSeenVideoHistoryPicker() {
+        if (activeFragment != null && activeFragment.isAdded()) {
+            ImportSeenVideoHistoryPreference.pickFile(activeFragment);
+        } else {
+            SettingsActionBanner.showNotice(Utils.getContext(), L10n.t(
+                    "Reopen TIKXOR settings, then choose the file"));
+        }
+    }
+
+    /** Import a font file, whose picker answers the page that asked. */
+    public static void openImportedFontPicker(boolean emoji) {
+        if (activeFragment != null && activeFragment.isAdded()) {
+            ImportedFontPreference.pickFile(activeFragment, emoji);
+        } else {
+            SettingsActionBanner.showNotice(Utils.getContext(), L10n.t(
+                    "Reopen TIKXOR settings, then choose the file"));
+        }
+    }
+
+    /** Pick a badge picture (#549), whose picker answers the page that asked. */
+    public static void openBadgePicturePicker() {
+        if (activeFragment != null && activeFragment.isAdded()) {
+            CustomBadgePreference.pickFile(activeFragment);
+        } else {
+            SettingsActionBanner.showNotice(Utils.getContext(), L10n.t(
+                    "Reopen TIKXOR settings, then choose the file"));
+        }
+    }
+
+    /** Save your likes from a TikTok data export, whose picker answers the page that asked. */
+    public static void openLikesExportPicker() {
+        if (activeFragment != null && activeFragment.isAdded()) {
+            LikesExportPreference.pickFile(activeFragment);
+        } else {
+            SettingsActionBanner.showNotice(Utils.getContext(), L10n.t(
+                    "Reopen TIKXOR settings, then choose the file"));
+        }
+    }
+
+    /**
+     * Owes a restart for a file the next start reads rather than a setting, the way turning
+     * TIKXOR back on owes one for its marker file, and says so on the page open now.
+     */
+    static void noteFileRestartPending(String key) {
+        AbstractPreferenceFragment.restartPending.add(key);
+        TikTokPreferenceFragment open = active();
+        if (open != null) open.refreshRestartPending();
+    }
+
+    /** Takes back a restart {@link #noteFileRestartPending} owed, once what needed it is undone. */
+    static void noteFileRestartSettled(String key) {
+        AbstractPreferenceFragment.restartPending.remove(key);
+        TikTokPreferenceFragment open = active();
+        if (open != null) open.refreshRestartPending();
+    }
+
+    /** Save or Restore seen history, whose picker answers the page that asked. */
+    public static void openSeenHistoryFilePicker(int request) {
+        if (activeFragment != null && activeFragment.isAdded()) {
+            SeenHistoryFilePreference.pickFile(activeFragment, request);
+        } else {
+            SettingsActionBanner.showNotice(Utils.getContext(), L10n.t(
+                    "Reopen TIKXOR settings, then choose the file"));
+        }
+    }
+
+    public static void openDownloadPathFolderPicker(DownloadPathPreference preference) {
+        if (activeFragment == null) {
+            app.morphe.extension.shared.Utils.showToastLong(L10n.t(
+                    "No folder picker here. Type the folder in the row."));
+            return;
+        }
+
+        pendingDownloadPathKey = preference.getKey();
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        intent.addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            activeFragment.startActivityForResult(intent, REQUEST_DOWNLOAD_PATH_FOLDER);
+        } catch (ActivityNotFoundException exception) {
+            pendingDownloadPathKey = null;
+            app.morphe.extension.shared.Utils.showToastLong(L10n.t(
+                    "No folder picker here. Type the folder in the row."));
+        }
+    }
+
+    @Override
+    protected void initialize() {
+        final var context = getActivity();
+        activeFragment = this;
+        // Set again at the end. A page that fails to build shows its error rows with no bar.
+        barHeader = null;
+
+        // Nothing sets one. The framework only raises that dialog for a setting carrying a
+        // userDialogMessage, and no setting in this bundle has one, so this was a translated
+        // string for a screen nobody could reach. The safety net Reset and Undo do want is its
+        // own item on the roadmap.
+        confirmDialogTitle = null;
+
+        // The two sentences the shared library says on this bundle's behalf. It cannot reach a
+        // translation table itself, so they are handed to it once, from here, where the
+        // settings screen is being built and a context is at hand.
+        savedMessage = L10n.t(context, "Saved. Restart TikTok to apply this.");
+        // The green button pinned under the page is the restart a switch owes. A white bar with
+        // Restart now came up beside it as well, and went after a few seconds while the button
+        // stayed (S22, 12-12), so the bar is only for a page that can't show the button.
+        AbstractPreferenceFragment.setRestartFeedbackPresenter((feedbackContext, ignored) -> {
+            TikTokPreferenceFragment open = active();
+            if (open != null && open.restartButtonShown()) return;
+            SettingsActionBanner.showRestart(feedbackContext,
+                    RestartPendingPreference.label(feedbackContext));
+        });
+        PauseAndDiagnosticsPage.localize(context);
+
+        SettingsUi.syncDarkMode(context);
+
+        PreferenceScreen preferenceScreen = getPreferenceManager().createPreferenceScreen(context);
+        setPreferenceScreen(preferenceScreen);
+
+        openPage = null;
+        resetRow = null;
+        searchScreen = null;
+        searchInput = null;
+        searchRows.clear();
+        pendingSummaries.clear();
+        reasonSummaries.clear();
+        // The bar isn't a row: onCreateView pins it above the list, so it stays as the rows scroll.
+        masterHeader = SettingsHeaderPreference.master(context, this::navigateBack);
+        createMasterMenu(context, preferenceScreen);
+        if (settingsAsList()) home.showAsList(true);
+        Bundle arguments = getArguments();
+        ArrayList<String> expanded = restoringState ? restoredExpanded
+                : arguments == null ? null : arguments.getStringArrayList(ARG_EXPANDED);
+        restoreExpanded(expanded);
+        if (!restoringState) {
+            openPage(getRequestedSection());
+            if (getRequestedHub() == Hub.ABOUT) home.expandAbout();
+            String row = getTargetKey();
+            if (row == null && arguments != null) row = arguments.getString(ARG_RETURN_ROW);
+            if (row != null) expandOwner(row);
+        }
+        if (restoringState ? restoredSearch
+                : arguments != null && arguments.getBoolean(ARG_SEARCH, false)) {
+            createSearchMenu(context, preferenceScreen);
+        }
+        restartPending = new RestartPendingPreference(context);
+        refreshRestartPending();
+        barHeader = masterHeader;
+        pinBar();
+        showChips();
+    }
+
+    @Override
+    protected void onRestartPendingChanged() {
+        refreshRestartPending();
+    }
+
+    /** The title of {@code key}'s own row in the search index, or null when no page shows it. */
+    private CharSequence indexedTitle(String key) {
+        if (searchIndex == null || key == null) return null;
+        for (SearchResult result : searchIndex) {
+            if (result.member == null && key.equals(result.key)) return result.title;
+        }
+        return null;
+    }
+
+    /**
+     * Pins the restart row while a restart is owed and takes it away when nothing is, and lets
+     * the rows that owe it say "Restart pending" in place of the sentence every restart-gated
+     * row carries, so the reader can see which of their changes are still waiting.
+     */
+    private void refreshRestartPending() {
+        PreferenceScreen screen = getPreferenceScreen();
+        Context context = getActivity();
+        if (screen == null || restartPending == null || context == null) return;
+        boolean owed = !restartPendingKeys().isEmpty();
+        boolean shown = screen.findPreference(RestartPendingPreference.KEY) != null;
+        // Only touched while something is owed or shown. removePreference notifies the
+        // hierarchy whether or not the row was there, which rebuilt every page's list once
+        // more at open and moved twenty captures by a switch frame. While owed, the row is
+        // taken out and put back so the list rebinds the count.
+        if (shown) screen.removePreference(restartPending);
+        if (owed) screen.addPreference(restartPending);
+        showRestartButton(owed);
+
+        String generic = L10n.t(context, TogglePreference.RESTART_SENTENCE);
+        // The sentence it replaces ends in a full stop and sits inside prose ("... Restart
+        // pending. If the old layout is still there, unfold again."), so this keeps one.
+        String pending = L10n.t(context, "Restart pending") + ".";
+        java.util.List<String> owedKeys = restartPendingKeys();
+        for (Preference row : allRows(screen)) {
+            if (!owedKeys.contains(row.getKey())) continue;
+            CharSequence summary = row == null ? null : row.getSummary();
+            if (summary == null || !summary.toString().contains(generic)) continue;
+            row.setSummary(summary.toString().replace(generic, pending));
+            pendingSummaries.add(row);
+        }
+        // A switch flipped back owes nothing, so its row says what it said before.
+        for (Preference row : new java.util.ArrayList<>(pendingSummaries)) {
+            if (owedKeys.contains(row.getKey())) continue;
+            pendingSummaries.remove(row);
+            CharSequence summary = row == null ? null : row.getSummary();
+            if (summary == null || !summary.toString().contains(pending)) continue;
+            row.setSummary(summary.toString().replace(pending, generic));
+        }
+    }
+
+    /**
+     * The green button pinned under the page while a restart is owed, gone otherwise. It was a row
+     * at the top of the list, between the chips and Search, which pushed the page down, and a
+     * white bar with Restart now came up beside it as well (S22, 12-07 and 12-12).
+     */
+    private void showRestartButton(boolean owed) {
+        if (restartSlot == null || restartPending == null) return;
+        restartSlot.removeAllViews();
+        if (owed) {
+            restartSlot.addView(restartPending.getView(null, restartSlot),
+                    new android.widget.FrameLayout.LayoutParams(-1, -2));
+        }
+        restartSlot.setVisibility(owed ? View.VISIBLE : View.GONE);
+    }
+
+    /** Whether the green button shows under this page now, so nothing else need offer a restart. */
+    boolean restartButtonShown() {
+        return restartSlot != null && restartSlot.getVisibility() == View.VISIBLE && isAdded();
+    }
+
+    private void removeSearchRows() {
+        for (Preference row : searchRows) {
+            searchScreen.removePreference(row);
+            reasonSummaries.remove(row);
+            pendingSummaries.remove(row);
+        }
+        searchRows.clear();
+    }
+
+    private void updateSearchLongClicks() {
+        View view = getView();
+        ListView list = view == null ? null : view.findViewById(android.R.id.list);
+        if (list != null) list.setLongClickable(searchScreen != null);
+    }
+
+    private static java.util.List<String> restartPendingKeys() {
+        synchronized (AbstractPreferenceFragment.restartPending) {
+            return new java.util.ArrayList<>(AbstractPreferenceFragment.restartPending);
+        }
+    }
+
+    /**
+     * The list under a bar that stays put, with the chips' pinned copy laid over the list's top
+     * and the green restart button pinned under it.
+     */
+    @Override
+    public View onCreateView(android.view.LayoutInflater inflater, android.view.ViewGroup container,
+                             Bundle savedInstanceState) {
+        View rows = super.onCreateView(inflater, container, savedInstanceState);
+        Context context = inflater.getContext();
+        android.widget.LinearLayout page = new android.widget.LinearLayout(context);
+        page.setOrientation(android.widget.LinearLayout.VERTICAL);
+        barSlot = new android.widget.FrameLayout(context);
+        page.addView(barSlot, new android.widget.LinearLayout.LayoutParams(-1, -2));
+        // Over the list rather than above it, so the copy coming and going never moves the rows.
+        android.widget.FrameLayout stack = new android.widget.FrameLayout(context);
+        stack.addView(rows, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        chipSlot = new android.widget.FrameLayout(context);
+        chipSlot.setTag(PINNED_CHIPS_TAG);
+        stack.addView(chipSlot, new android.widget.FrameLayout.LayoutParams(-1, -2, android.view.Gravity.TOP));
+        page.addView(stack, new android.widget.LinearLayout.LayoutParams(-1, 0, 1f));
+        restartSlot = new android.widget.FrameLayout(context);
+        restartSlot.setTag(RESTART_SLOT_TAG);
+        restartSlot.setBackgroundColor(SettingsUi.background());
+        restartSlot.setVisibility(View.GONE);
+        // Above the gesture bar: the page around it runs on underneath, the button doesn't.
+        SystemBarInsets.padUnderBottomBar(restartSlot, 0);
+        page.addView(restartSlot, new android.widget.LinearLayout.LayoutParams(-1, -2));
+        pinBar();
+        showChips();
+        PreferenceScreen screen = getPreferenceScreen();
+        showRestartButton(screen != null && screen.findPreference(RestartPendingPreference.KEY) != null);
+        return page;
+    }
+
+    /** Puts the main header's bar in its slot, again if the page was built anew under it. */
+    private void pinBar() {
+        if (barSlot == null) return;
+        barSlot.removeAllViews();
+        if (barHeader == null) return;
+        barSlot.addView(barHeader.getView(null, barSlot), new android.widget.FrameLayout.LayoutParams(-1, -2));
+        showTitle();
+    }
+
+    /**
+     * The bar's title: Search settings while a search is typed, else TIKXOR, left off while the
+     * header's own name is on screen. A category's page has none: its bar is the back arrow alone,
+     * and the page names itself beside its tile.
+     */
+    private void showTitle() {
+        if (barHeader == null) return;
+        boolean searching = searchScreen != null && !shownSearch.isEmpty();
+        barHeader.showTitle(searching ? L10n.t(getActivity(), "Search settings") : null,
+                openPage != null || headerNameShown());
+    }
+
+    /**
+     * The chips' pinned copy over the list's top, once the page's own chips have scrolled up out
+     * of sight, and nothing while they show or on the main page.
+     */
+    private void showPinnedChips() {
+        if (chipSlot == null) return;
+        Context context = getActivity();
+        View view = getView();
+        ListView list = view == null ? null : view.findViewById(android.R.id.list);
+        boolean pin = false;
+        if (openPage != null && list != null && home.chipsRow != null && list.getAdapter() != null) {
+            int at = -1;
+            for (int position = 0; position < list.getAdapter().getCount(); position++) {
+                if (list.getAdapter().getItem(position) == home.chipsRow) {
+                    at = position;
+                    break;
+                }
+            }
+            int first = list.getFirstVisiblePosition();
+            View top = list.getChildAt(0);
+            pin = at >= 0 && (at < first || at == first && top != null && top.getTop() < list.getPaddingTop());
+        }
+        boolean show = pin && context != null;
+        boolean shown = chipSlot.getChildCount() > 0;
+        if (show ? shown && pinnedChipsFor == openPage : !shown) return;
+        // The list calls this from inside a layout too, after the slot was measured. Chips added
+        // then stay 0 px high until something else lays the page out, so they wait for its end.
+        if (chipSlot.isInLayout()) {
+            chipSlot.post(this::showPinnedChips);
+            return;
+        }
+        chipSlot.removeAllViews();
+        pinnedChipsFor = show ? openPage : null;
+        if (show) {
+            chipSlot.addView(CategoryStrip.build(context, home.chips(context, openPage), true),
+                    new android.widget.FrameLayout.LayoutParams(-1, -2));
+        }
+    }
+
+    /**
+     * Whether some of the header's name is on screen. A search scrolls its field to the top and the
+     * header away, and so can a reader, and then the bar names the page.
+     */
+    private boolean headerNameShown() {
+        View view = getView();
+        ListView list = view == null ? null : view.findViewById(android.R.id.list);
+        if (list == null || home.pageHeader == null) return false;
+        View name = list.findViewWithTag(SettingsHeader.NAME);
+        return name != null && name.isShown() && name.getLocalVisibleRect(new android.graphics.Rect());
+    }
+
+    @Override
+    public void onViewCreated(View view, Bundle savedInstanceState) {
+        super.onViewCreated(view, savedInstanceState);
+
+        ListView list = view.findViewById(android.R.id.list);
+        if (list != null) {
+            // A layout calls this too, so the bar learns when the header comes and goes as well as scrolls.
+            list.setOnScrollListener(new android.widget.AbsListView.OnScrollListener() {
+                @Override public void onScrollStateChanged(android.widget.AbsListView view, int state) {
+                }
+
+                @Override public void onScroll(android.widget.AbsListView view, int first, int count, int total) {
+                    showTitle();
+                    showPinnedChips();
+                }
+            });
+            SettingsPageList.styleList(getActivity(), list);
+        }
+        Activity activity = getActivity();
+        if (activity != null) SettingsPageList.styleWindow(activity, view);
+    }
+
+    @SuppressWarnings("deprecation")
+    @Override public android.animation.Animator onCreateAnimator(
+            int transit, boolean enter, int nextAnim) {
+        if ((transit == 0 && nextAnim == 0) || getActivity() == null) {
+            return super.onCreateAnimator(transit, enter, nextAnim);
+        }
+        return SettingsPageList.transition(getActivity(), transit, enter);
+    }
+
+    @Override public void onSaveInstanceState(Bundle outState) {
+        outState.putStringArrayList(EXPANDED_STATE,
+                searchExpanded == null ? home.expandedGroups() : new ArrayList<>(searchExpanded));
+        outState.putBoolean(SEARCH_ACTIVE_STATE, searchScreen != null);
+        super.onSaveInstanceState(outState);
+        rememberSearchPosition();
+        outState.putInt(SEARCH_POSITION_STATE, searchPosition);
+        outState.putInt(SEARCH_OFFSET_STATE, searchOffset);
+        outState.putString(SEARCH_POSITION_QUERY_STATE, searchPositionQuery);
+        ImportSeenVideoHistoryPreference.savePickerState(outState);
+        SeenHistoryFilePreference.savePickerState(outState);
+        outState.putString(PENDING_DOWNLOAD_PATH_STATE, pendingDownloadPathKey);
+        if (searchInput != null) {
+            String query = searchInput.getQuery();
+            if (!query.isEmpty()) outState.putString(SEARCH_QUERY_STATE, query);
+        }
+    }
+
+    @Override public void onActivityCreated(Bundle state) {
+        super.onActivityCreated(state);
+        ImportSeenVideoHistoryPreference.restorePickerState(state);
+        SeenHistoryFilePreference.restorePickerState(state);
+        if (pendingDownloadPathKey == null && state != null) {
+            pendingDownloadPathKey = state.getString(PENDING_DOWNLOAD_PATH_STATE);
+        }
+        if (state != null && searchInput != null) {
+            searchPosition = state.getInt(SEARCH_POSITION_STATE, -1);
+            searchOffset = state.getInt(SEARCH_OFFSET_STATE);
+            searchPositionQuery = state.getString(SEARCH_POSITION_QUERY_STATE);
+            String savedQuery = state.getString(SEARCH_QUERY_STATE);
+            if (savedQuery != null && !savedQuery.isEmpty()) {
+                searchInput.setQuery(savedQuery);
+                updateSearchResults(savedQuery);
+            }
+        }
+        // Before the rows bind, so the first frame already has its dots.
+        if (getActivity() != null) NewSettingDots.start(getActivity(), pages::newSettingRows);
+        ListView list = getView().findViewById(android.R.id.list);
+        if (list != null && list.getAdapter() != null) {
+            styledAdapter = new SettingsListAdapter(list.getAdapter(), searchRows);
+            styledAdapter.setCardBreaks(item -> home.startsCard(item, resetRow));
+            styledAdapter.setShown(this::shownOnPage);
+            list.setAdapter(styledAdapter);
+            // The platform reads a tap's row from its own list, which an open page filters, so
+            // each tap goes on with the row's place in that list.
+            list.setOnItemClickListener((parent, row, position, id) -> {
+                PreferenceScreen screen = getPreferenceScreen();
+                SettingsListAdapter adapter = styledAdapter;
+                if (screen == null || adapter == null) return;
+                int headers = ((ListView) parent).getHeaderViewsCount();
+                screen.onItemClick(parent, row, adapter.rootPosition(position - headers) + headers, id);
+            });
+            SettingsPageList.enableSearchLongClick(list);
+            updateSearchLongClicks();
+            restoreSearchPosition(list);
+            String targetKey = getTargetKey();
+            String returnRow = getArguments() == null ? null : getArguments().getString(ARG_RETURN_ROW);
+            boolean returning = arrived;
+            arrived = true;
+            if (!returning && targetKey == null && returnRow != null && state == null) {
+                // Only on arrival: a recreated page keeps the scroll the list saved for it.
+                scrollToPreference(list, returnRow, false);
+                list.post(() -> scrollToPreference(list, returnRow, false));
+            }
+            if (!returning && targetKey != null && state == null) {
+                scrollToPreference(list, targetKey, false);
+                list.post(() -> {
+                    if (!isAdded() || getView() == null) return;
+                    if (findPreference(targetKey) == null) {
+                        SettingsActionBanner.showNotice(getActivity(), L10n.t(getActivity(),
+                                "This setting isn't available. Search for another setting."));
+                    } else scrollToPreference(list, targetKey);
+                });
+                // Only on arrival. A recreated page brings back the dialog it had open, with the
+                // boxes as they were, and one closed before the recreation stays closed.
+                String member = getArguments().getString(ARG_TARGET_MEMBER);
+                Preference row = findPreference(targetKey);
+                if (state == null && member != null && row instanceof SwitchListPreference) {
+                    list.post(() -> {
+                        if (isAdded()) ((SwitchListPreference) row).showChoicesAt(member);
+                    });
+                } else if (state == null && member != null && row instanceof ProfileTabChecklistPreference) {
+                    list.post(() -> {
+                        if (isAdded()) ((ProfileTabChecklistPreference) row).showRowsAt(member);
+                    });
+                }
+            }
+        }
+    }
+
+    @Override public void onDestroyView() {
+        // The search page raises the keyboard for its field, and popping the page left it up
+        // over whatever page came next until Back was pressed once more. The system Back closes
+        // it because the field still has focus; taking it down with the view covers the header's
+        // Back and a tapped result alike, since both replace this view.
+        rememberSearchPosition();
+        hideKeyboard();
+        if (styledAdapter != null) {
+            styledAdapter.dispose();
+            styledAdapter = null;
+        }
+        // A page another one opened over (a section, the Lab) stays on the back stack with no
+        // view, and these held its whole old view tree there until it came back. The rows are
+        // the screen's and stay; the next onCreateView builds the slots and the bar's title again.
+        barSlot = null;
+        chipSlot = null;
+        restartSlot = null;
+        if (masterHeader != null) masterHeader.forgetViews();
+        super.onDestroyView();
+    }
+
+    private void rememberSearchPosition() {
+        View view = getView();
+        ListView list = view == null ? null : view.findViewById(android.R.id.list);
+        if (searchInput == null || list == null || list.getChildCount() == 0) return;
+        searchPosition = list.getFirstVisiblePosition();
+        searchOffset = list.getChildAt(0).getTop() - list.getPaddingTop();
+        searchPositionQuery = searchInput.getQuery();
+    }
+
+    private void restoreSearchPosition(ListView list) {
+        int position = searchPosition, offset = searchOffset;
+        String query = searchPositionQuery;
+        if (position < 0 || query == null) return;
+        searchPosition = -1;
+        list.post(() -> {
+            if (getView() != null && getView().findViewById(android.R.id.list) == list
+                    && searchInput != null && query.equals(searchInput.getQuery()) && list.getCount() > 0)
+                list.setSelectionFromTop(Math.min(position, list.getCount() - 1), offset);
+        });
+    }
+
+    private Section getRequestedSection() {
+        Bundle arguments = getArguments();
+        if (arguments == null) {
+            return null;
+        }
+        String name = arguments.getString(ARG_SECTION);
+        if (name == null) {
+            return null;
+        }
+        try {
+            return Section.valueOf(name);
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
+    private boolean isSearchRequested() {
+        return searchScreen != null;
+    }
+
+    private Hub getRequestedHub() {
+        Bundle arguments = getArguments();
+        String name = arguments == null ? null : arguments.getString(ARG_HUB);
+        if (name == null) return null;
+        try {
+            return Hub.valueOf(name);
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
+    /** Sections stay on this screen; home() accepts old section-page markers too. */
+    String pageKey() {
+        return isSearchRequested() ? PAGE_SEARCH : PAGE_HOME;
+    }
+
+    String returnMarker() {
+        ArrayList<String> expanded = searchExpanded == null ? home.expandedGroups() : searchExpanded;
+        String page = pageKey();
+        if (!expanded.isEmpty()) page += ":" + android.text.TextUtils.join(",", expanded);
+        String row = rowInView();
+        return row == null ? page : page + ROW_MARK + row;
+    }
+
+    /** The first row whole on screen, or null while the page is at its top. */
+    private String rowInView() {
+        View view = getView();
+        ListView list = view == null ? null : view.findViewById(android.R.id.list);
+        if (list == null || list.getAdapter() == null || list.getFirstVisiblePosition() == 0) return null;
+        int first = list.getFirstVisiblePosition();
+        for (int index = 0; index < list.getChildCount(); index++) {
+            Object item = list.getAdapter().getItem(first + index);
+            if (list.getChildAt(index).getTop() < 0 || !(item instanceof Preference)) continue;
+            String key = ((Preference) item).getKey();
+            if (key != null && !key.isEmpty() && key.indexOf(ROW_MARK) < 0) return key;
+        }
+        return null;
+    }
+
+    /** Restores current inline markers and older section-page links on the main screen. */
+    public static TikTokPreferenceFragment home(String marker) {
+        TikTokPreferenceFragment home = new TikTokPreferenceFragment();
+        Bundle arguments = new Bundle();
+        if (marker != null) {
+            int mark = marker.indexOf(ROW_MARK);
+            String page = mark < 0 ? marker : marker.substring(0, mark);
+            if (mark >= 0 && mark < marker.length() - 1)
+                arguments.putString(ARG_RETURN_ROW, marker.substring(mark + 1));
+            if (page.equals(PAGE_SEARCH) || page.startsWith(PAGE_SEARCH + ":"))
+                arguments.putBoolean(ARG_SEARCH, true);
+            if (page.startsWith(PAGE_SECTION)) {
+                arguments.putString(ARG_SECTION, page.substring(PAGE_SECTION.length()));
+            } else if (page.equals(PAGE_HUB + Hub.ABOUT.name())) {
+                arguments.putString(ARG_HUB, Hub.ABOUT.name());
+            } else if (page.startsWith(PAGE_HOME + ":") || page.startsWith(PAGE_SEARCH + ":")) {
+                arguments.putStringArrayList(ARG_EXPANDED,
+                        new ArrayList<>(java.util.Arrays.asList(
+                                page.substring(page.indexOf(':') + 1).split(","))));
+            }
+        }
+        if (!arguments.isEmpty()) home.setArguments(arguments);
+        return home;
+    }
+
+    /** Legacy callers resolve a page marker to a configured main screen. */
+    public static TikTokPreferenceFragment forPage(String page) {
+        if (page == null || page.equals(PAGE_HOME) || page.startsWith(PAGE_HOME + "#")) return null;
+        String name = page.split("#", 2)[0];
+        if (name.equals(PAGE_SEARCH) || name.startsWith(PAGE_SEARCH + ":")
+                || name.startsWith(PAGE_HOME + ":") || name.equals(PAGE_HUB + Hub.ABOUT.name()))
+            return home(page);
+        if (name.startsWith(PAGE_SECTION)) {
+            try {
+                Section.valueOf(name.substring(PAGE_SECTION.length()));
+                return home(page);
+            } catch (IllegalArgumentException gone) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private String getTargetKey() {
+        Bundle arguments = getArguments();
+        if (arguments == null) {
+            return null;
+        }
+        String key = arguments.getString(ARG_TARGET_KEY);
+        return key == null || key.isEmpty() ? null : key;
+    }
+
+    private void createSearchMenu(Context context, PreferenceScreen screen) {
+        if (searchScreen != null) return;
+        // The results show over every category, and ending the search goes back to the page it
+        // started on, as HushGram's does.
+        Section from = openPage;
+        closePage();
+        // The list view's pages are fixed open, so they fold first like every other page does.
+        if (settingsAsList()) home.showAsList(false);
+        searchExpanded = home.expandedGroups();
+        if (from != null && !searchExpanded.contains(from.name())) searchExpanded.add(from.name());
+        for (SettingsMenuPreference menu : home.sectionMenus.values()) menu.setExpanded(false);
+        if (home.aboutMenu != null) home.aboutMenu.setExpanded(false);
+        searchScreen = screen;
+        home.hideSearchControls(screen);
+        searchInput = new SettingsSearchInputPreference(context, this::updateSearchResults);
+        searchInput.setKey("action_search_settings");
+        searchInput.setOrder(-900);
+        screen.addPreference(searchInput);
+        searchIndex = buildSearchIndex(context, FeatureGateLabRuntime.isInstalled());
+        updateSearchResults("");
+        updateSearchLongClicks();
+    }
+
+    private void updateSearchResults(String query) {
+        if (searchScreen == null) {
+            return;
+        }
+        removeSearchRows();
+
+        // Folding happens before the empty check: a query of nothing but accent marks is not
+        // empty as typed but folds away to nothing, and every setting contains "".
+        String typed = query == null ? "" : query.trim();
+        shownSearch = typed;
+        showTitle();
+        String normalizedQuery = normalizeSearchText(typed);
+        if (normalizedQuery.isEmpty()) {
+            if (typed.isEmpty()) {
+                if (searchInput != null) searchInput.hideResultCount();
+                if (!addRecentSearches()) {
+                    addSearchState("Start typing", "Search by name, description or category.");
+                }
+            } else {
+                // "???" folds to nothing as well. Start typing, under a box with text in it,
+                // read as if the search had ignored it.
+                if (searchInput != null) searchInput.showResultCount(0);
+                addSearchState("No matching settings", NO_MATCHES_SUMMARY);
+            }
+            return;
+        }
+
+        // Whole-word hits first, title hits ahead of description hits: SearchMatch has the why.
+        List<SearchResult> matches = app.morphe.extension.tiktok.settings.SearchMatch.rank(searchIndex, typed);
+        if (searchInput != null) searchInput.showResultCount(matches.size());
+        if (matches.isEmpty()) {
+            addSearchState("No matching settings", NO_MATCHES_SUMMARY);
+            return;
+        }
+
+        int order = -700;
+        java.util.Set<String> flipped = new java.util.HashSet<>();
+        for (SearchResult result : matches) {
+            // A plain switch is flipped right here, the way it is on its page, and the page's
+            // change handling does the rest: the restart row, availability, the saved value.
+            // One row per setting, so two pages binding the same switch can't disagree.
+            Setting<?> setting = result.flipsInPlace ? Setting.getSettingFromPath(result.key) : null;
+            if (setting instanceof app.morphe.extension.shared.settings.BooleanSetting
+                    && setting.isAvailable() && flipped.add(setting.key)) {
+                SearchTogglePreference toggle = new SearchTogglePreference(getActivity(), result.title,
+                        result.displaySummary(), (app.morphe.extension.shared.settings.BooleanSetting) setting, typed, () -> {
+                            searchIndexStale = true;
+                            openSection(result.section, result.key, null);
+                        });
+                toggle.setOrder(order++);
+                mark(toggle, resultIcon(result));
+                searchRows.add(toggle);
+                searchScreen.addPreference(toggle);
+                continue;
+            }
+            // A row its parent holds back reads as its page shows it: greyed, with the switch to
+            // turn on first (#413).
+            Setting<?> own = result.member == null ? Setting.getSettingFromPath(result.key) : null;
+            String note = own == null || own.isAvailable() ? null
+                    : waitingNote(getActivity(), own, this::indexedTitle);
+            Preference row = note == null ? new Preference(getActivity())
+                    : new WaitingResultPreference(getActivity());
+            row.setTitle(result.title);
+            String summary = result.displaySummary();
+            if (note != null && !summary.endsWith(note)) {
+                boolean ownLine = summary.contains("\n")
+                        || !(own instanceof app.morphe.extension.shared.settings.BooleanSetting);
+                summary = summary.isEmpty() ? note : summary + (ownLine ? "\n" : " ") + note;
+            }
+            row.setSummary(summary);
+            row.setOrder(order++);
+            mark(row, resultIcon(result));
+            row.setOnPreferenceClickListener(preference -> {
+                app.morphe.extension.tiktok.settings.SettingsSearchHistory.add(typed);
+                // A result's page can change what the rows show, so they read again on the way back.
+                // A dialog or a link can't, and a plain pause (the screen going off) leaves them be.
+                searchIndexStale = !LicensesPreference.KEY.equals(result.key)
+                        && !MorpheTikTokAboutPreference.KEY.equals(result.key)
+                        && !SUPPORT_KEY.equals(result.key)
+                        && !REPORT_PROBLEM_KEY.equals(result.key);
+                if (FEATURE_GATE_LAB_KEY.equals(result.key)) {
+                    FeatureGateLabFragment.open(getActivity());
+                } else if (LicensesPreference.KEY.equals(result.key)) {
+                    LicensesPreference.show(getActivity());
+                } else if (MorpheTikTokAboutPreference.KEY.equals(result.key)) {
+                    Utils.openLink(MorpheTikTokAboutPreference.SOURCE_URL);
+                } else if (SUPPORT_KEY.equals(result.key)) {
+                    SettingsHomePage.openWebPage(getActivity(), SUPPORT_URL);
+                } else if (REPORT_PROBLEM_KEY.equals(result.key)) {
+                    home.reportProblem();
+                } else if (SUSPENDED_KEY.equals(result.key)) {
+                    openSuspended();
+                } else if (BuildDetailsPreference.KEY.equals(result.key)
+                        || ReleaseNotes.KEY.equals(result.key)) {
+                    openHub(Hub.ABOUT, result.key);
+                } else if (result.foundByChoiceOnly(typed)) {
+                    openChoices(result.section, result.key);
+                } else {
+                    openSection(result.section, result.key, result.member);
+                }
+                return true;
+            });
+            searchRows.add(row);
+            searchScreen.addPreference(row);
+        }
+    }
+
+    /**
+     * Recent searches under the empty box, with a row that forgets them all (#232, after
+     * OmerKurdi79's version). False when there are none, for Start typing to show instead.
+     */
+    private boolean addRecentSearches() {
+        List<String> recent = app.morphe.extension.tiktok.settings.SettingsSearchHistory.recent();
+        if (recent.isEmpty()) return false;
+        Context context = getActivity();
+        int order = -700;
+        Preference heading = new SectionHeadingPreference(context, "Recent searches");
+        heading.setOrder(order++);
+        searchRows.add(heading);
+        searchScreen.addPreference(heading);
+        for (String item : recent) {
+            RecentSearchPreference row = new RecentSearchPreference(context, item,
+                    picked -> {
+                        // A bound box searches through its own text watcher; one not yet bound doesn't.
+                        if (searchInput != null) searchInput.setQuery(picked);
+                        if (!picked.equals(shownSearch)) updateSearchResults(picked);
+                    },
+                    forgotten -> {
+                        app.morphe.extension.tiktok.settings.SettingsSearchHistory.remove(forgotten);
+                        updateSearchResults("");
+                    });
+            row.setOrder(order++);
+            mark(row, SettingsIcons.SEARCH);
+            searchRows.add(row);
+            searchScreen.addPreference(row);
+        }
+        Preference clear = new ClearSearchHistoryRow(context);
+        clear.setTitle(L10n.t(context, "Clear search history"));
+        clear.setOrder(order);
+        mark(clear, SettingsIcons.DELETE);
+        clear.setOnPreferenceClickListener(preference -> {
+            app.morphe.extension.tiktok.settings.SettingsSearchHistory.clear();
+            updateSearchResults("");
+            return true;
+        });
+        searchRows.add(clear);
+        searchScreen.addPreference(clear);
+        return true;
+    }
+
+    /** Forgets the recent searches where it stands, so it goes without the chevron. */
+    private static final class ClearSearchHistoryRow extends Preference
+            implements app.morphe.extension.shared.settings.preference.ImmediateAction {
+        ClearSearchHistoryRow(Context context) {
+            super(context);
+        }
+
+        @Override public boolean actsOnTap() {
+            return true;
+        }
+    }
+
+    private void addSearchState(String title, String summary) {
+        Preference state = new Preference(getActivity());
+        state.setTitle(L10n.t(getActivity(), title));
+        state.setSummary(L10n.t(getActivity(), summary));
+        state.setSelectable(false);
+        state.setOrder(-700);
+        mark(state, SettingsIcons.SEARCH);
+        searchRows.add(state);
+        searchScreen.addPreference(state);
+    }
+
+    /** A result's icon: one its key's words call for, or its section's. */
+    private static String resultIcon(SearchResult result) {
+        return SettingsIcons.forKey(result.key, result.section == null
+                ? SettingsIcons.SETTINGS : SettingsIcons.forMenu(result.section.icon));
+    }
+
+    public static void setReleaseVersionForTests(String version) {
+        AboutSettingsPage.setReleaseVersionForTests(version);
+    }
+
+    private List<SearchResult> buildSearchIndex(Context context, boolean featureGateLabInstalled) {
+        return pages.buildSearchIndex(context, featureGateLabInstalled);
+    }
+
+    /** A setting's row on a page, the way a preset's preview names it (#685). */
+    static final class SettingRow {
+        final String title;
+        /** The page the row is on, as its menu names it. */
+        final String page;
+        /** A choice row's labels by value, or null for any other row. */
+        @androidx.annotation.Nullable final java.util.Map<String, String> labels;
+
+        SettingRow(String title, String page, @androidx.annotation.Nullable java.util.Map<String, String> labels) {
+            this.title = title;
+            this.page = page;
+            this.labels = labels;
+        }
+    }
+
+    java.util.Map<String, SettingRow> settingRows() {
+        return pages.settingRows();
+    }
+
+    static void highlightRow(ListView list, int position) {
+        SettingsPageList.highlightRow(list, position);
+    }
+
+    static void clearRecycledHighlight(View row, Object preference) {
+        SettingsPageList.clearRecycledHighlight(row, preference);
+    }
+
+    static Intent anyWebPageIntent() {
+        return SettingsHomePage.anyWebPageIntent();
+    }
+
+    static Intent browserPageIntent(Context context, String url) {
+        return SettingsHomePage.browserPageIntent(context, url);
+    }
+
+    static String browserPackage(Context context) {
+        return SettingsHomePage.browserPackage(context);
+    }
+
+    /**
+     * The rows [marks] names that this build's pages carry, each once, in the pages' order, with
+     * the page each is on and a way to it there: what Show them lists and Turn them all off turns
+     * off (#622). The pages are walked the way search walks them, so a switch whose patch was left
+     * out of the bundle has no row here either, and a box in a checklist row counts by its own key.
+     */
+    List<TikTokSeesList.Row> tiktokSees(java.util.Set<String> marks) {
+        List<TikTokSeesList.Row> rows = new ArrayList<>();
+        Activity activity = getActivity();
+        if (activity == null) return rows;
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (SearchResult result : buildSearchIndex(activity, FeatureGateLabRuntime.isInstalled())) {
+            String key = result.member != null ? result.member : result.key;
+            if (result.section == null || key == null || !marks.contains(key) || !seen.add(key)) continue;
+            Section section = result.section;
+            String rowKey = result.key;
+            String member = result.member;
+            rows.add(new TikTokSeesList.Row(key, result.title, L10n.t(activity, section.title),
+                    () -> openSection(section, rowKey, member)));
+        }
+        return rows;
+    }
+
+    void resetPage(Section section) {
+        SettingsPageReset.reset(getActivity(), home.sectionMenus.get(section), section);
+    }
+
+    Section currentPage() {
+        return openPage;
+    }
+
+    void selectSection(Section section) {
+        closeSearch();
+        openPage(section);
+        updateUIToSettingValues();
+        refreshRestartPending();
+    }
+
+    void refreshShownRows() {
+        if (styledAdapter != null) styledAdapter.setShown(this::shownOnPage);
+    }
+
+    /**
+     * Opens [section]'s page in place of the main page: its tile and name at the top, its rows on
+     * one card, Reset to defaults at the end and the chips pinned under the bar. The list view has
+     * every page open already, so there it only makes sure this one's rows are built.
+     */
+    void openPage(Section section) {
+        if (section == null) return;
+        SettingsMenuPreference menu = home.sectionMenus.get(section);
+        if (menu == null) return;
+        if (settingsAsList()) {
+            home.expandSection(section);
+            return;
+        }
+        if (openPage == section) return;
+        if (openPage != null) leavePage();
+        home.expandSection(section);
+        openPage = section;
+        menu.setHero(true);
+        menu.setSelectable(false);
+        resetRow = SettingsPageReset.create(this, section);
+        if (resetRow != null) menu.addPreference(resetRow);
+        refreshShownRows();
+        showChips();
+        showTitle();
+        View view = getView();
+        ListView list = view == null ? null : view.findViewById(android.R.id.list);
+        if (list != null) list.setSelection(0);
+    }
+
+    /** Back on an open page: the main page again. False when none is open. */
+    boolean closePage() {
+        if (openPage == null) return false;
+        Section was = openPage;
+        leavePage();
+        refreshShownRows();
+        showChips();
+        showTitle();
+        // The main page comes back at the category the reader came from.
+        SettingsMenuPreference menu = home.sectionMenus.get(was);
+        View view = getView();
+        ListView list = view == null ? null : view.findViewById(android.R.id.list);
+        // In the grid, the tiles are where it came from.
+        String back = gridShown() ? CategoryGrid.KEY : menu == null ? null : menu.getKey();
+        if (list != null && back != null) list.post(() -> scrollToPreference(list, back, false));
+        return true;
+    }
+
+    private void leavePage() {
+        SettingsMenuPreference menu = home.sectionMenus.get(openPage);
+        openPage = null;
+        if (menu != null) {
+            if (resetRow != null) menu.removePreference(resetRow);
+            menu.setHero(false);
+            menu.setSelectable(true);
+            menu.setExpanded(false);
+        }
+        resetRow = null;
+    }
+
+    /**
+     * What the list shows: on an open page the search, the chips, its own head and its rows; on
+     * the main page everything but the chips. The restart button is never a row of the list, it's
+     * pinned under it.
+     */
+    private boolean shownOnPage(Object item) {
+        if (item == restartPending && restartPending != null) return false;
+        return home.showsRow(item, openPage, styledAdapter);
+    }
+
+    /**
+     * The chips while a page is open: a row of the list right under Search, and its pinned copy
+     * over the list once that row scrolls away. Nothing on the main page.
+     */
+    private void showChips() {
+        if (home.chipsRow != null) home.chipsRow.refresh();
+        pinnedChipsFor = null;
+        if (chipSlot != null) chipSlot.removeAllViews();
+        View view = getView();
+        if (view != null) view.post(this::showPinnedChips);
+    }
+
+    /** The row under the search: switches the view, saves it, and says what the next tap gives. */
+    void toggleListView() {
+        boolean list = !settingsAsList();
+        Settings.SETTINGS_AS_LIST.save(list);
+        closeSearch();
+        home.showAsList(list);
+        if (list) {
+            updateUIToSettingValues();
+            refreshRestartPending();
+        }
+        home.refreshViewToggles(list);
+        refreshShownRows();
+    }
+
+    private void restoreExpanded(List<String> groups) {
+        if (groups == null) return;
+        for (String name : groups) {
+            if (Hub.ABOUT.name().equals(name)) home.expandAbout();
+            else {
+                Section section;
+                try { section = Section.valueOf(name); }
+                catch (IllegalArgumentException gone) { continue; /* Removed sections stay absent. */ }
+                if (settingsAsList()) home.expandSection(section);
+                else openPage(section);
+            }
+        }
+    }
+
+    private void expandOwner(String key) {
+        if (BuildDetailsPreference.KEY.equals(key) || ReleaseNotes.KEY.equals(key)
+                || MorpheTikTokAboutPreference.KEY.equals(key) || LicensesPreference.KEY.equals(key)) {
+            home.expandAbout();
+            return;
+        }
+        if (findPreference(key) != null) return;
+        for (SearchResult result : buildSearchIndex(getActivity(), FeatureGateLabRuntime.isInstalled())) {
+            if (key.equals(result.key) || key.equals(result.member)) {
+                openPage(result.section);
+                return;
+            }
+        }
+    }
+
+    void refreshBackupSettings() { updateUIToSettingValues(); }
+
+    /**
+     * The settings page in front now, or null. After a rotation or a return from the file picker
+     * it is not the page a file read or write started on, and that page is gone.
+     */
+    static TikTokPreferenceFragment active() {
+        TikTokPreferenceFragment current = activeFragment;
+        return current != null && current.isAdded() ? current : null;
+    }
+
+    /**
+     * Opens Feed screen at one of its rows, for a row on another page that points there. The
+     * page the pointer sits on is the one in front, so it opens in place, scrolls and flashes.
+     */
+    public static void openFeedScreenRow(String key) {
+        TikTokPreferenceFragment open = active();
+        if (open != null) open.openSection(Section.INTERFACE, key, null);
+    }
+
+    /**
+     * Where a file read or write reports its outcome: the page open now, else the window it
+     * started in, else the fallback, which the banner turns into a toast.
+     */
+    static Context reportWindow(java.lang.ref.WeakReference<Activity> started, Context fallback) {
+        TikTokPreferenceFragment open = active();
+        Activity activity = open != null ? open.getActivity() : null;
+        if (activity == null) activity = started.get();
+        return activity != null ? activity : fallback;
+    }
+
+    /** Reconciles a preset's batch write with the controls and restart debt on this screen. */
+    static void onSettingsBatchChanged(java.util.Map<Setting<?>, Object> previousValues) {
+        app.morphe.extension.tiktok.feed.FeedTextSize.onSettingChanged();
+        app.morphe.extension.tiktok.comment.CommenterDetails.onSettingChanged();
+        app.morphe.extension.tiktok.feed.GridSearch.onSettingChanged();
+        TikTokPreferenceFragment current = activeFragment;
+        if (current == null || !current.isAdded()) return;
+        for (java.util.Map.Entry<Setting<?>, Object> entry : previousValues.entrySet()) {
+            Setting<?> setting = entry.getKey();
+            if (setting.rebootApp && !java.util.Objects.equals(entry.getValue(), setting.savedValue())) {
+                current.noteRestartPending(setting, entry.getValue());
+            }
+        }
+        current.updateUIToSettingValues();
+        current.refreshRestartPending();
+    }
+
+    void openSearch() {
+        if (searchScreen != null) return;
+        createSearchMenu(getActivity(), getPreferenceScreen());
+        View view = getView();
+        ListView list = view == null ? null : view.findViewById(android.R.id.list);
+        if (list != null) list.post(() -> scrollToPreference(list, "action_search_settings", false));
+    }
+
+    boolean closeSearch() {
+        if (searchScreen == null) return false;
+        hideKeyboard();
+        removeSearchRows();
+        searchScreen.removePreference(searchInput);
+        home.restoreSearchControls(searchScreen);
+        searchScreen = null;
+        updateSearchLongClicks();
+        searchInput = null;
+        searchIndex = null;
+        shownSearch = "";
+        restoreExpanded(searchExpanded);
+        searchExpanded = null;
+        if (settingsAsList()) home.showAsList(true);
+        updateUIToSettingValues();
+        refreshRestartPending();
+        showTitle();
+        return true;
+    }
+
+    void openSection(Section section) { openSection(section, null, null); }
+
+    /** A row found by a choice it isn't set to opens with that list showing, so the match is visible. */
+    private void openChoices(Section section, String key) {
+        openSection(section, key, null);
+        View view = getView();
+        if (view == null) return;
+        view.post(() -> {
+            if (!isAdded() || getView() == null) return;
+            Preference row = findPreference(key);
+            if (row instanceof ChoicePreference) ((ChoicePreference) row).openChoices();
+        });
+    }
+
+    private void openSuspended() {
+        closeSearch();
+        closePage();
+        Preference card = findPreference(SUSPENDED_KEY);
+        if (card instanceof SettingsMenuPreference) ((SettingsMenuPreference) card).setExpanded(true);
+        revealInline(SUSPENDED_KEY, null);
+    }
+
+    private void openHub(Hub hub, String targetKey) {
+        closeSearch();
+        // A search started on a category's page ends on that page, which shows none of About's rows.
+        closePage();
+        home.expandAbout();
+        revealInline(targetKey == null ? home.aboutMenu.getKey() : targetKey, null);
+    }
+
+    private void openSection(Section section, String targetKey, String targetMember) {
+        closeSearch();
+        openPage(section);
+        updateUIToSettingValues();
+        refreshRestartPending();
+        SettingsMenuPreference menu = home.sectionMenus.get(section);
+        revealInline(targetKey == null && menu != null ? menu.getKey() : targetKey, targetMember);
+    }
+
+    private void revealInline(String key, String member) {
+        if (key == null) return;
+        View view = getView();
+        ListView list = view == null ? null : view.findViewById(android.R.id.list);
+        if (list == null) return;
+        list.post(() -> {
+            if (!isAdded() || getView() == null) return;
+            scrollToPreference(list, key);
+            scrollUntilLaidOut(list, key);
+            Preference row = findPreference(key);
+            if (row == null) {
+                SettingsActionBanner.showNotice(getActivity(), L10n.t(getActivity(),
+                        "This setting isn't available. Search for another setting."));
+                return;
+            }
+            if (member != null && row instanceof SwitchListPreference)
+                ((SwitchListPreference) row).showChoicesAt(member);
+            else if (member != null && row instanceof ProfileTabChecklistPreference)
+                ((ProfileTabChecklistPreference) row).showRowsAt(member);
+        });
+    }
+
+    /** Search consumes Back; expanded categories never create a navigation history. */
+    public boolean closeInlineSearch() { return closeSearch() || closePage(); }
+
+    private void navigateBack() {
+        if (!closeSearch() && !closePage()) closeSettings();
+    }
+
+    private void hideKeyboard() {
+        View view = getView();
+        if (view == null) return;
+        InputMethodManager manager = (InputMethodManager) view.getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (manager != null) manager.hideSoftInputFromWindow(view.getWindowToken(), 0);
+    }
+
+    private void closeSettings() {
+        Activity activity = getActivity();
+        if (activity != null) {
+            activity.finish();
+        }
+    }
+
+    /** Redraws the Screen time rows as this screen comes to the front and once a minute after. */
+    private final android.os.Handler budgetTicks = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable budgetTick = new Runnable() {
+        @Override public void run() {
+            app.morphe.extension.tiktok.settings.preference.categories.ScreenTimePreferenceCategory.redrawOpenPages();
+            budgetTicks.postDelayed(this, 60_000L);
+        }
+    };
+
+    /**
+     * Builds the home page. An add-on bundle wraps this method by name to put its own row on the
+     * page (Add-on bundles in the README), so it stays on the fragment with this signature.
+     */
+    private void createMasterMenu(Context context, PreferenceScreen screen) {
+        home.build(context, screen);
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        activeFragment = this;
+        refreshStatusCard();
+        // Back from a section onto the master menu: whatever was changed there is owed here.
+        refreshRestartPending();
+        // Back from a result's page onto the search: the index copied each row's summary when it
+        // was built, so a list, number or text setting changed there still read its old value
+        // (Caption background said Dark after it was set to TikTok default, S25 2026-10-18).
+        if (searchIndexStale && searchScreen != null) {
+            searchIndexStale = false;
+            searchIndex = buildSearchIndex(getActivity(), FeatureGateLabRuntime.isInstalled());
+            updateSearchResults(searchInput == null ? "" : searchInput.getQuery());
+        }
+        // A phone asleep over the day's start pauses this screen, so coming back is when the
+        // Screen time rows are most likely to be out of date.
+        budgetTicks.removeCallbacks(budgetTick);
+        budgetTick.run();
+    }
+
+    @Override
+    public void onPause() {
+        budgetTicks.removeCallbacks(budgetTick);
+        // The new rows the person has had on screen are no longer new next time.
+        NewSettingDots.commit();
+        super.onPause();
+    }
+
+    @Override
+    public void onDestroy() {
+        budgetTicks.removeCallbacks(budgetTick);
+        if (activeFragment == this) {
+            activeFragment = null;
+            // The pending key deliberately survives: the picker destroys this fragment while it
+            // is open, and clearing it here dropped the folder the reader had just chosen.
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (ImportSeenVideoHistoryPreference.onResult(this, requestCode, resultCode, data)) return;
+        if (SeenHistoryFilePreference.onResult(this, requestCode, resultCode, data)) return;
+        if (SettingsBackupPreference.onResult(this, requestCode, resultCode, data)) return;
+        if (FeedPresetsPreference.onResult(this, requestCode, resultCode, data)) return;
+        if (ImportedFontPreference.onResult(this, requestCode, resultCode, data)) return;
+        if (LikesExportPreference.onResult(this, requestCode, resultCode, data)) return;
+        if (CustomBadgePreference.onResult(this, requestCode, resultCode, data)) return;
+        if (requestCode != REQUEST_DOWNLOAD_PATH_FOLDER) {
+            return;
+        }
+
+        String pendingKey = pendingDownloadPathKey;
+        pendingDownloadPathKey = null;
+        if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
+            return;
+        }
+
+        Preference found = pendingKey == null ? null : findPreference(pendingKey);
+        if (!(found instanceof DownloadPathPreference)) {
+            app.morphe.extension.shared.Utils.showToastLong(
+                    L10n.t("Couldn't tell which folder to update. Choose it again."));
+            return;
+        }
+        DownloadPathPreference preference = (DownloadPathPreference) found;
+
+        String relativePath = getRelativePrimaryStoragePath(data.getData());
+        if (relativePath == null) {
+            preference.applyPickedPath(null);
+            return;
+        }
+
+        preference.applyPickedPath(relativePath);
+    }
+
+    private static String getRelativePrimaryStoragePath(Uri uri) {
+        try {
+            String treeDocumentId = DocumentsContract.getTreeDocumentId(uri);
+            if (treeDocumentId == null) {
+                return null;
+            }
+
+            String prefix = "primary:";
+            if (!treeDocumentId.startsWith(prefix)) {
+                return null;
+            }
+
+            return treeDocumentId.substring(prefix.length());
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+}
