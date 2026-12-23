@@ -72,6 +72,23 @@ plugins {
     id("software.morphe.patches") version "2.3.1"
 }
 
+
+dependencyResolutionManagement {
+    repositories {
+        maven {
+            name = "MorphePackages"
+            url = uri("https://maven.pkg.github.com/MorpheApp/registry")
+            credentials {
+                username = System.getenv("GITHUB_ACTOR") ?: "github"
+                password = System.getenv("GITHUB_TOKEN") ?: ""
+            }
+        }
+        mavenCentral()
+        google()
+        maven("https://jitpack.io")
+    }
+}
+
 settings {
     extensions {
         defaultNamespace = "app.morphe.extension"
